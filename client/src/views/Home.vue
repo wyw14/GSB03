@@ -11,6 +11,14 @@
         <p>正在寻找一段温暖的秘密...</p>
       </div>
 
+      <div v-else-if="loadError" class="empty-state">
+        <span class="empty-icon">⚠️</span>
+        <p>{{ message }}</p>
+        <button class="btn btn-primary" @click="fetchRandomSecret">
+          重试
+        </button>
+      </div>
+
       <div v-else-if="!hasSecret" class="empty-state">
         <span class="empty-icon">🌸</span>
         <p>{{ message }}</p>
@@ -28,6 +36,7 @@
               🔄 换一个
             </button>
           </div>
+          <p v-if="notice" class="notice">{{ notice }}</p>
         </div>
       </transition>
 
@@ -47,22 +56,89 @@ import { useRouter } from 'vue-router'
 const router = useRouter()
 const loading = ref(true)
 const hasSecret = ref(false)
+const loadError = ref(false)
 const secret = ref(null)
 const message = ref('')
+const notice = ref('')
 
 async function fetchRandomSecret() {
   loading.value = true
+  loadError.value = false
+  notice.value = ''
+
+  // 排除当前秘密：由服务端在多于一条时保证换到不同内容。
+  const currentId = secret.value?.id
+  const url = currentId
+    ? `/api/secrets/random?exclude=${encodeURIComponent(currentId)}`
+    : '/api/secrets/random'
+
+  // 超时保护：覆盖从建立连接到读取完响应体的全过程。
+  // fetch 在响应头到达时即 resolve，若响应体只传一部分就停住，
+  // 只有让同一个超时持续到 response.json() 完成，才能中断卡住的读取。
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(), 8000)
+
   try {
-    const response = await fetch('/api/secrets/random')
-    const data = await response.json()
-    hasSecret.value = data.hasSecret
-    secret.value = data.secret
-    message.value = data.message
-  } catch (error) {
-    console.error('获取秘密失败:', error)
+    const response = await fetch(url, { signal: controller.signal })
+
+    // 非 2xx：这是服务端错误，不能描述成网络故障。
+    if (!response.ok) {
+      loadError.value = true
+      hasSecret.value = false
+      let serverError = ''
+      try {
+        const errData = await response.json()
+        serverError = errData && errData.error ? errData.error : ''
+      } catch (parseErr) {
+        // 读取错误响应体时若被超时中断，交给外层按超时处理。
+        if (parseErr.name === 'AbortError') throw parseErr
+        serverError = ''
+      }
+      message.value = serverError
+        ? `服务器错误：${serverError}`
+        : `服务器返回错误（${response.status}），请稍后重试`
+      return
+    }
+
+    // 在同一超时保护下读取响应体。
+    let data
+    try {
+      data = await response.json()
+    } catch (parseErr) {
+      // 响应体读取被超时中断：交给外层按超时处理。
+      if (parseErr.name === 'AbortError') throw parseErr
+      // 其余为非 JSON 或空响应体，这是响应格式问题，不能描述成网络故障。
+      loadError.value = true
+      hasSecret.value = false
+      message.value = '服务器响应格式异常，请稍后重试'
+      return
+    }
+
+    if (data.hasSecret) {
+      // 传入的当前标识在服务端已不存在：说明当前秘密已失效。
+      if (data.excludeStale) {
+        notice.value = '当前秘密已失效，已为你重新加载'
+      } else if (currentId && data.secret?.id === currentId) {
+        // 仅一条时服务端会返回相同秘密：保留当前内容并提示暂无其它。
+        notice.value = '暂时没有其它秘密了'
+      }
+      hasSecret.value = true
+      secret.value = data.secret
+    } else {
+      hasSecret.value = false
+      secret.value = null
+      message.value = data.message || '还没有被宽恕的秘密，成为第一个分享的人吧'
+    }
+  } catch (err) {
+    // fetch reject 或读取中断只对应超时中断与无法连接两类，按实际类型给出准确提示。
+    loadError.value = true
     hasSecret.value = false
-    message.value = '暂时无法连接到服务器'
+    message.value = err.name === 'AbortError'
+      ? '服务器长时间无响应，请稍后重试'
+      : '无法连接到服务器，请检查网络后重试'
   } finally {
+    // 无论成功、失败还是超时都结束加载并清理定时器，避免永久卡在加载中。
+    clearTimeout(timeoutId)
     loading.value = false
   }
 }
@@ -173,6 +249,13 @@ onMounted(() => {
   align-items: center;
   flex-wrap: wrap;
   gap: 15px;
+}
+
+.notice {
+  margin-top: 15px;
+  text-align: center;
+  color: #888;
+  font-size: 14px;
 }
 
 .status-badge {

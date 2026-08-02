@@ -40,7 +40,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted, watch } from 'vue'
+import { ref, onMounted, onBeforeUnmount, watch } from 'vue'
 
 const props = defineProps({
   visible: {
@@ -55,6 +55,22 @@ const showMessage = ref(false)
 const leaves = ref([])
 
 const leafEmojis = ['🍃', '🌿', '🍂', '🌱', '☘️']
+
+// 保存定时器句柄，确保动画隐藏、组件卸载或路由离开时能全部清除，
+// 避免旧动画的迟到回调再次触发 complete 造成状态错乱。
+let messageTimer = null
+let completeTimer = null
+
+function clearTimers() {
+  if (messageTimer) {
+    clearTimeout(messageTimer)
+    messageTimer = null
+  }
+  if (completeTimer) {
+    clearTimeout(completeTimer)
+    completeTimer = null
+  }
+}
 
 function generateLeaves() {
   const count = 25
@@ -72,24 +88,37 @@ function generateLeaves() {
   }
 }
 
+function startAnimation() {
+  clearTimers() // 重新播放前先清除上一轮遗留的定时器
+  generateLeaves()
+  showMessage.value = false
+  messageTimer = setTimeout(() => {
+    showMessage.value = true
+  }, 1500)
+  completeTimer = setTimeout(() => {
+    completeTimer = null
+    emit('complete')
+  }, 5000)
+}
+
 watch(() => props.visible, (newVal) => {
   if (newVal) {
-    generateLeaves()
-    setTimeout(() => {
-      showMessage.value = true
-    }, 1500)
-    setTimeout(() => {
-      emit('complete')
-    }, 5000)
+    startAnimation()
   } else {
+    // 隐藏时立即清除定时器，防止迟到的 complete 回调触发状态变化。
+    clearTimers()
     showMessage.value = false
   }
 })
 
 onMounted(() => {
   if (props.visible) {
-    generateLeaves()
+    startAnimation()
   }
+})
+
+onBeforeUnmount(() => {
+  clearTimers()
 })
 </script>
 

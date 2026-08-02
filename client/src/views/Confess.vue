@@ -5,7 +5,7 @@
       @complete="handleAnimationComplete"
     />
 
-    <div class="card confess-card" v-if="!showAnimation">
+    <div class="card confess-card" v-if="!showAnimation && !showComplete">
       <div class="card-header">
         <span class="icon">🕊️</span>
         <h2>倾诉你的秘密</h2>
@@ -20,8 +20,8 @@
           rows="8"
           :disabled="submitting"
         ></textarea>
-        <div class="char-count">
-          {{ secretContent.length }} / 500
+        <div class="char-count" :class="{ 'over-limit': trimmedLength > maxLength }">
+          {{ trimmedLength }} / {{ maxLength }}
         </div>
       </div>
 
@@ -33,7 +33,7 @@
         <button
           class="btn btn-primary submit-btn"
           @click="submitSecret"
-          :disabled="submitting || !secretContent.trim() || secretContent.length > 500"
+          :disabled="submitting || !secretContent.trim() || trimmedLength > maxLength"
         >
           <span v-if="submitting">
             <span class="btn-spinner"></span>
@@ -71,8 +71,8 @@
 </template>
 
 <script setup>
-import { ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
+import { useRouter, onBeforeRouteLeave } from 'vue-router'
 import ForgivenessAnimation from '../components/ForgivenessAnimation.vue'
 
 const router = useRouter()
@@ -82,19 +82,63 @@ const error = ref('')
 const showAnimation = ref(false)
 const showComplete = ref(false)
 
+const maxLength = 500
+
+// 按用户实际看到的完整字符（字素簇）计数，与服务端一致：
+// 带肤色的表情、旗帜、家庭组合等由多个码点组成的表情只算一个字符。
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+function countGraphemes(str) {
+  let count = 0
+  for (const _segment of graphemeSegmenter.segment(str)) {
+    count++
+  }
+  return count
+}
+
+// 与服务端一致：先去除首尾空白，再按完整字符计数。
+const trimmedLength = computed(() => countGraphemes(secretContent.value.trim()))
+const overLimitMessage = `内容不能超过${maxLength}字`
+
+// 幂等提交标识：仅当去除首尾空白后的内容与上次提交完全一致时，才复用同一标识作为重试；
+// 内容发生变化即视为新的提交，生成新的标识，避免服务端把旧记录当作本次结果返回。
+let pendingSubmissionId = null
+let pendingContent = null
+
+// 刚超过 500 字时立即在错误区说明原因，恢复到 500 字以内时及时清除该提示。
+watch(trimmedLength, (len) => {
+  if (len > maxLength) {
+    error.value = overLimitMessage
+  } else if (error.value === overLimitMessage) {
+    error.value = ''
+  }
+})
+
 async function submitSecret() {
-  if (!secretContent.value.trim()) {
+  const trimmed = secretContent.value.trim()
+  if (!trimmed) {
     error.value = '请输入你想倾诉的内容'
     return
   }
 
-  if (secretContent.value.length > 500) {
-    error.value = '内容不能超过500字'
+  if (countGraphemes(trimmed) > maxLength) {
+    error.value = `内容不能超过${maxLength}字`
     return
+  }
+
+  // 内容不变则复用标识（同一次重试），内容改变则生成新标识（新的提交）。
+  if (!pendingSubmissionId || pendingContent !== trimmed) {
+    pendingSubmissionId = crypto.randomUUID()
+    pendingContent = trimmed
   }
 
   submitting.value = true
   error.value = ''
+
+  // 超时保护：覆盖请求建立、响应头到达与完整响应体读取的全过程。
+  // fetch 在响应头到达时即 resolve，若服务端只发送部分响应体后保持连接，
+  // 只有让同一个超时持续到 response.json() 完成，才能中断卡住的读取，避免永远停在“提交中”。
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(), 8000)
 
   try {
     const response = await fetch('/api/secrets', {
@@ -103,40 +147,79 @@ async function submitSecret() {
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({
-        content: secretContent.value
-      })
+        content: secretContent.value,
+        submissionId: pendingSubmissionId
+      }),
+      signal: controller.signal
     })
 
-    const data = await response.json()
+    let data = null
+    try {
+      data = await response.json()
+    } catch (parseErr) {
+      // 读取响应体被超时中断：交给外层按超时处理。
+      if (parseErr.name === 'AbortError') throw parseErr
+      // 其余为非 JSON 或空响应体：不伪装成成功，给出明确错误。
+      data = null
+    }
 
-    if (response.ok) {
+    if (response.ok && data && data.success) {
       showAnimation.value = true
+    } else if (response.status === 409) {
+      // 同一标识对应了不同内容：保留当前文字、结束提交、不播放动画，
+      // 清除标识以便下次用全新标识重新提交。
+      pendingSubmissionId = null
+      pendingContent = null
+      error.value = (data && data.error) || '提交冲突，请重新提交'
+      submitting.value = false
     } else {
-      error.value = data.error || '提交失败，请稍后重试'
+      error.value = (data && data.error) || '提交失败，请稍后重试'
       submitting.value = false
     }
   } catch (err) {
-    console.error('提交失败:', err)
-    error.value = '无法连接到服务器，请稍后重试'
+    // 超时或传输中断：保留当前文字、结束等待、不播放动画。
+    // 保留 pendingSubmissionId，内容不变时重试仍复用同一标识，避免重复保存。
+    if (err.name === 'AbortError') {
+      error.value = '服务器长时间无响应，请稍后重试'
+    } else {
+      error.value = '无法连接到服务器，请稍后重试'
+    }
     submitting.value = false
+  } finally {
+    clearTimeout(timeoutId)
   }
 }
 
 function handleAnimationComplete() {
+  // 动画结束：隐藏动画并进入完成页；submitting 归位以便下次提交。
   showAnimation.value = false
   showComplete.value = true
+  submitting.value = false
 }
 
 function resetForm() {
+  // “再分享一个”始终开始一次全新的提交，清空内容与提交标识。
   secretContent.value = ''
   showComplete.value = false
+  showAnimation.value = false
   error.value = ''
   submitting.value = false
+  pendingSubmissionId = null
+  pendingContent = null
 }
 
 function goHome() {
   router.push('/')
 }
+
+// 路由离开前隐藏动画，触发子组件清除定时器，避免迟到回调改动已卸载页面的状态。
+onBeforeRouteLeave(() => {
+  showAnimation.value = false
+})
+
+onBeforeUnmount(() => {
+  showAnimation.value = false
+})
 </script>
 
 <style scoped>
@@ -225,6 +308,11 @@ function goHome() {
   right: 15px;
   font-size: 13px;
   color: #999;
+}
+
+.char-count.over-limit {
+  color: #dc2626;
+  font-weight: 600;
 }
 
 .error-message {
@@ -326,5 +414,16 @@ function goHome() {
   gap: 15px;
   justify-content: center;
   flex-wrap: wrap;
+}
+
+/* 完成页在白色卡片上：覆盖全局 btn-secondary 的白字白底样式，保证按钮清晰可见。 */
+.complete-actions .btn-secondary {
+  background: #f0f0f0;
+  color: #4a4a4a;
+  border: 1px solid #d0d0d0;
+}
+
+.complete-actions .btn-secondary:hover {
+  background: #e4e4e4;
 }
 </style>
