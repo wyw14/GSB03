@@ -40,7 +40,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted, watch } from 'vue'
+import { ref, onMounted, onBeforeUnmount, watch } from 'vue'
 
 const props = defineProps({
   visible: {
@@ -53,6 +53,21 @@ const emit = defineEmits(['complete'])
 
 const showMessage = ref(false)
 const leaves = ref([])
+
+// 记录定时器句柄，隐藏或卸载时必须清除，否则旧动画会迟到触发 complete 改乱父组件状态
+let messageTimer = null
+let completeTimer = null
+
+function clearTimers() {
+  if (messageTimer !== null) {
+    clearTimeout(messageTimer)
+    messageTimer = null
+  }
+  if (completeTimer !== null) {
+    clearTimeout(completeTimer)
+    completeTimer = null
+  }
+}
 
 const leafEmojis = ['🍃', '🌿', '🍂', '🌱', '☘️']
 
@@ -73,12 +88,15 @@ function generateLeaves() {
 }
 
 watch(() => props.visible, (newVal) => {
+  clearTimers()
   if (newVal) {
     generateLeaves()
-    setTimeout(() => {
+    messageTimer = setTimeout(() => {
+      messageTimer = null
       showMessage.value = true
     }, 1500)
-    setTimeout(() => {
+    completeTimer = setTimeout(() => {
+      completeTimer = null
       emit('complete')
     }, 5000)
   } else {
@@ -90,6 +108,10 @@ onMounted(() => {
   if (props.visible) {
     generateLeaves()
   }
+})
+
+onBeforeUnmount(() => {
+  clearTimers()
 })
 </script>
 
