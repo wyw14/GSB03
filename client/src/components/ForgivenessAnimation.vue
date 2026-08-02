@@ -40,7 +40,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted, watch } from 'vue'
+import { ref, onMounted, onUnmounted, watch } from 'vue'
 
 const props = defineProps({
   visible: {
@@ -55,6 +55,21 @@ const showMessage = ref(false)
 const leaves = ref([])
 
 const leafEmojis = ['🍃', '🌿', '🍂', '🌱', '☘️']
+
+// 持有定时器引用，确保动画隐藏或卸载时旧定时器不会迟到触发状态变化
+let messageTimer = null
+let completeTimer = null
+
+function clearTimers() {
+  if (messageTimer) {
+    clearTimeout(messageTimer)
+    messageTimer = null
+  }
+  if (completeTimer) {
+    clearTimeout(completeTimer)
+    completeTimer = null
+  }
+}
 
 function generateLeaves() {
   const count = 25
@@ -72,24 +87,35 @@ function generateLeaves() {
   }
 }
 
+function start() {
+  clearTimers()
+  generateLeaves()
+  showMessage.value = false
+  messageTimer = setTimeout(() => {
+    showMessage.value = true
+  }, 1500)
+  completeTimer = setTimeout(() => {
+    emit('complete')
+  }, 5000)
+}
+
 watch(() => props.visible, (newVal) => {
   if (newVal) {
-    generateLeaves()
-    setTimeout(() => {
-      showMessage.value = true
-    }, 1500)
-    setTimeout(() => {
-      emit('complete')
-    }, 5000)
+    start()
   } else {
+    clearTimers()
     showMessage.value = false
   }
 })
 
 onMounted(() => {
   if (props.visible) {
-    generateLeaves()
+    start()
   }
+})
+
+onUnmounted(() => {
+  clearTimers()
 })
 </script>
 
