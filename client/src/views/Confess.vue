@@ -1,11 +1,11 @@
 <template>
   <div class="confess-container">
     <ForgivenessAnimation
-      :visible="showAnimation"
+      :visible="phase === 'animation'"
       @complete="handleAnimationComplete"
     />
 
-    <div class="card confess-card" v-if="!showAnimation">
+    <div class="card confess-card" v-if="phase === 'form'">
       <div class="card-header">
         <span class="icon">🕊️</span>
         <h2>倾诉你的秘密</h2>
@@ -20,20 +20,24 @@
           rows="8"
           :disabled="submitting"
         ></textarea>
-        <div class="char-count">
-          {{ secretContent.length }} / 500
+        <div class="char-count" :class="{ over: isOverLimit }">
+          {{ trimmedLength }} / 500
         </div>
       </div>
 
-      <div v-if="error" class="error-message">
-        {{ error }}
+      <div v-if="overLimitError" class="error-message">
+        {{ overLimitError }}
+      </div>
+
+      <div v-if="submitError" class="error-message">
+        {{ submitError }}
       </div>
 
       <div class="form-actions">
         <button
           class="btn btn-primary submit-btn"
           @click="submitSecret"
-          :disabled="submitting || !secretContent.trim() || secretContent.length > 500"
+          :disabled="submitting || trimmedLength === 0 || isOverLimit"
         >
           <span v-if="submitting">
             <span class="btn-spinner"></span>
@@ -51,14 +55,14 @@
       </div>
     </div>
 
-    <div class="card complete-card" v-else-if="showComplete">
+    <div class="card complete-card" v-else-if="phase === 'complete'">
       <div class="complete-content">
         <span class="complete-icon">💜</span>
         <h2>宽恕已完成</h2>
         <p>你的秘密已经被温柔地保存</p>
         <p>愿你获得内心的平静</p>
         <div class="complete-actions">
-          <button class="btn btn-secondary" @click="resetForm">
+          <button class="btn btn-secondary-on-card" @click="resetForm">
             再分享一个
           </button>
           <button class="btn btn-primary" @click="goHome">
@@ -71,72 +75,141 @@
 </template>
 
 <script setup>
-import { ref } from 'vue'
+import { ref, computed, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import ForgivenessAnimation from '../components/ForgivenessAnimation.vue'
+import { fetchJson } from '../api.js'
+import { countGraphemes } from '../grapheme.js'
+
+const maxLength = 500
 
 const router = useRouter()
 const secretContent = ref('')
 const submitting = ref(false)
-const error = ref('')
-const showAnimation = ref(false)
-const showComplete = ref(false)
+// submitError 仅用于服务端/网络错误；超限提示由 overLimitError 计算属性即时驱动，
+// 输入回到 500 字以内时自动清除，无需手动重置。
+const submitError = ref('')
+// 单一来源控制当前视图：form -> animation -> complete，避免互斥标志位错位。
+const phase = ref('form')
+
+// 按用户实际看到的完整字符计数（grapheme cluster），与服务端最终校验一致。
+const trimmedContent = computed(() => secretContent.value.trim())
+const trimmedLength = computed(() => countGraphemes(trimmedContent.value))
+const isOverLimit = computed(() => trimmedLength.value > maxLength)
+const overLimitError = computed(() =>
+  isOverLimit.value
+    ? `内容不能超过${maxLength}字（当前有效字数${trimmedLength.value}字）`
+    : ''
+)
+
+let alive = true
+// currentRequestId 绑定当前这组提交内容；只有内容完全一致时才作为同一次重试复用。
+let currentRequestId = newRequestId()
+// lastSubmittedContent 记录该 requestId 上一次实际提交的（去空白后）内容，
+// 用于检测内容是否变化：变化后必须换新的 requestId，避免命中旧提交的幂等结果。
+let lastSubmittedContent = ''
+
+function newRequestId() {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+    return crypto.randomUUID()
+  }
+  return 'id-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)
+}
 
 async function submitSecret() {
-  if (!secretContent.value.trim()) {
-    error.value = '请输入你想倾诉的内容'
+  if (submitting.value) return
+
+  if (trimmedLength.value === 0) {
+    submitError.value = '请输入你想倾诉的内容'
     return
   }
 
-  if (secretContent.value.length > 500) {
-    error.value = '内容不能超过500字'
+  if (isOverLimit.value) {
+    // 按钮已禁用，这里兜底；提示文字由 overLimitError 实时显示。
     return
   }
+
+  const contentToSubmit = trimmedContent.value
+
+  // 内容与该 requestId 上次提交的内容不一致时，视为一次全新提交，换新标识，
+  // 避免超时重试后内容已改成 B 却沿用上一次的 requestId 而拿到 A 的结果。
+  if (lastSubmittedContent !== contentToSubmit) {
+    currentRequestId = newRequestId()
+  }
+  lastSubmittedContent = contentToSubmit
 
   submitting.value = true
-  error.value = ''
+  submitError.value = ''
 
   try {
-    const response = await fetch('/api/secrets', {
+    const data = await fetchJson('/api/secrets', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({
-        content: secretContent.value
+        content: secretContent.value,
+        requestId: currentRequestId
       })
     })
 
-    const data = await response.json()
-
-    if (response.ok) {
-      showAnimation.value = true
-    } else {
-      error.value = data.error || '提交失败，请稍后重试'
+    if (!alive) return
+    // 成功后立刻解除提交态，再进入动画；动画结束再进入完成页。
+    // 成功结果（含服务端实际保存的 secret）必须对应本次提交的内容。
+    if (data && data.secret && data.secret.content !== contentToSubmit) {
+      // 防御：服务端返回的内容与本次提交不一致，不进入完成页。
+      submitError.value = '保存结果与提交内容不一致，请重新提交'
+      currentRequestId = newRequestId()
+      lastSubmittedContent = ''
       submitting.value = false
+      return
     }
+    submitting.value = false
+    phase.value = 'animation'
   } catch (err) {
+    if (!alive) return
     console.error('提交失败:', err)
-    error.value = '无法连接到服务器，请稍后重试'
+    const status = err && err.status
+    if (status === 409) {
+      // 幂等冲突：同一标识携带了不同内容。保留当前文字，结束提交中，不播放动画，
+      // 换一个新的提交标识，允许用户立即重新提交。
+      currentRequestId = newRequestId()
+      lastSubmittedContent = ''
+    }
+    submitError.value = (err && err.message) || '提交失败，请稍后重试'
     submitting.value = false
   }
 }
 
 function handleAnimationComplete() {
-  showAnimation.value = false
-  showComplete.value = true
+  if (!alive) return
+  phase.value = 'complete'
 }
 
 function resetForm() {
+  // “再分享一个”始终开始一次全新的提交，包括全新的提交标识。
   secretContent.value = ''
-  showComplete.value = false
-  error.value = ''
+  submitError.value = ''
   submitting.value = false
+  phase.value = 'form'
+  currentRequestId = newRequestId()
+  lastSubmittedContent = ''
 }
 
 function goHome() {
+  phase.value = 'form'
+  secretContent.value = ''
+  submitError.value = ''
+  submitting.value = false
+  currentRequestId = newRequestId()
+  lastSubmittedContent = ''
   router.push('/')
 }
+
+onBeforeUnmount(() => {
+  // 组件卸载（路由切换）时标记失活，避免迟到的动画/请求回调修改状态。
+  alive = false
+})
 </script>
 
 <style scoped>
@@ -225,6 +298,11 @@ function goHome() {
   right: 15px;
   font-size: 13px;
   color: #999;
+}
+
+.char-count.over {
+  color: #dc2626;
+  font-weight: 600;
 }
 
 .error-message {
@@ -326,5 +404,23 @@ function goHome() {
   gap: 15px;
   justify-content: center;
   flex-wrap: wrap;
+}
+
+/* 白色卡片上的次级按钮：必须清晰可见，不能再使用基于白色背景的半透明样式。 */
+.btn-secondary-on-card {
+  background: #f0f0f0;
+  color: #333;
+  border: 1px solid #d0d0d0;
+  padding: 12px 32px;
+  border-radius: 25px;
+  font-size: 16px;
+  cursor: pointer;
+  transition: all 0.3s ease;
+  font-weight: 500;
+}
+
+.btn-secondary-on-card:hover {
+  background: #e0e0e0;
+  transform: translateY(-2px);
 }
 </style>
