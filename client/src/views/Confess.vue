@@ -5,7 +5,7 @@
       @complete="handleAnimationComplete"
     />
 
-    <div class="card confess-card" v-if="!showAnimation">
+    <div class="card confess-card" v-if="!showAnimation && !showComplete">
       <div class="card-header">
         <span class="icon">🕊️</span>
         <h2>倾诉你的秘密</h2>
@@ -16,24 +16,25 @@
         <textarea
           v-model="secretContent"
           class="secret-input"
+          :class="{ 'input-error': overLimit }"
           placeholder="在这里写下你想说的话...&#10;&#10;也许是一件愧疚的事，&#10;也许是一个深藏的秘密，&#10;也许只是想找个地方倾诉..."
           rows="8"
           :disabled="submitting"
         ></textarea>
-        <div class="char-count">
-          {{ secretContent.length }} / 500
+        <div class="char-count" :class="{ 'count-over': overLimit }">
+          {{ trimmedLength }} / 500
         </div>
       </div>
 
-      <div v-if="error" class="error-message">
-        {{ error }}
+      <div v-if="validationError || error" class="error-message">
+        {{ validationError || error }}
       </div>
 
       <div class="form-actions">
         <button
           class="btn btn-primary submit-btn"
           @click="submitSecret"
-          :disabled="submitting || !secretContent.trim() || secretContent.length > 500"
+          :disabled="submitting || trimmedLength === 0 || overLimit"
         >
           <span v-if="submitting">
             <span class="btn-spinner"></span>
@@ -51,7 +52,7 @@
       </div>
     </div>
 
-    <div class="card complete-card" v-else-if="showComplete">
+    <div class="card complete-card" v-else-if="showComplete && !showAnimation">
       <div class="complete-content">
         <span class="complete-icon">💜</span>
         <h2>宽恕已完成</h2>
@@ -71,9 +72,13 @@
 </template>
 
 <script setup>
-import { ref } from 'vue'
+import { ref, computed, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import ForgivenessAnimation from '../components/ForgivenessAnimation.vue'
+import { countGraphemes } from '../utils/grapheme'
+
+const maxLength = 500
+const requestTimeout = 15000
 
 const router = useRouter()
 const secretContent = ref('')
@@ -82,19 +87,56 @@ const error = ref('')
 const showAnimation = ref(false)
 const showComplete = ref(false)
 
+let abortController = null
+let submissionId = newSubmissionId()
+let lastAttemptedContent = ''
+
+const trimmedLength = computed(() => countGraphemes(secretContent.value.trim()))
+const overLimit = computed(() => trimmedLength.value > maxLength)
+
+const validationError = computed(() => {
+  if (secretContent.value.length > 0 && trimmedLength.value === 0) {
+    return '内容不能为纯空白'
+  }
+  if (overLimit.value) {
+    return `内容不能超过${maxLength}字（当前${trimmedLength.value}字）`
+  }
+  return ''
+})
+
+function newSubmissionId() {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+    return crypto.randomUUID()
+  }
+  return 's-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10)
+}
+
 async function submitSecret() {
-  if (!secretContent.value.trim()) {
+  if (submitting.value) return
+  if (trimmedLength.value === 0) {
     error.value = '请输入你想倾诉的内容'
     return
   }
-
-  if (secretContent.value.length > 500) {
-    error.value = '内容不能超过500字'
+  if (overLimit.value) {
+    error.value = `内容不能超过${maxLength}字`
     return
   }
 
+  const trimmed = secretContent.value.trim()
+
+  // 内容自上次尝试后发生变化时，视为全新提交并生成新的提交标识
+  if (lastAttemptedContent && trimmed !== lastAttemptedContent) {
+    submissionId = newSubmissionId()
+  }
+  lastAttemptedContent = trimmed
+
   submitting.value = true
   error.value = ''
+
+  abortController = new AbortController()
+  const timeoutId = setTimeout(() => abortController.abort(), requestTimeout)
+
+  let headersReceived = false
 
   try {
     const response = await fetch('/api/secrets', {
@@ -103,40 +145,91 @@ async function submitSecret() {
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({
-        content: secretContent.value
-      })
+        content: secretContent.value,
+        submissionId
+      }),
+      signal: abortController.signal
     })
+    headersReceived = true
 
-    const data = await response.json()
+    let data = null
+    try {
+      data = await response.json()
+    } catch (parseErr) {
+      // 超时中断发生在响应体读取阶段时，AbortError 必须向上抛给外层 catch，
+      // 不能被当成普通 JSON 解析失败，否则会误报“提交失败（200）”
+      if (parseErr.name === 'AbortError') throw parseErr
+      // 响应头已到（可能是 200）但响应体不完整或不是合法 JSON
+      if (response.ok) {
+        error.value = '服务器响应未完整返回，请重试'
+      } else {
+        error.value = `服务器返回了无法解析的响应（${response.status}）`
+      }
+      submitting.value = false
+      return
+    }
 
-    if (response.ok) {
+    if (response.ok && data && data.success) {
       showAnimation.value = true
+    } else if (response.status === 409) {
+      // 提交标识与已有内容冲突：保留当前文字，结束提交中，不播放动画
+      // 生成新标识，允许用户立即用新标识重新提交
+      submissionId = newSubmissionId()
+      lastAttemptedContent = ''
+      error.value = (data && data.error) || '提交冲突，请重新提交'
+      submitting.value = false
     } else {
-      error.value = data.error || '提交失败，请稍后重试'
+      error.value = (data && data.error) || `提交失败（${response.status}），请稍后重试`
       submitting.value = false
     }
   } catch (err) {
     console.error('提交失败:', err)
-    error.value = '无法连接到服务器，请稍后重试'
+    if (err.name === 'AbortError') {
+      // 响应头已收到但体未读完时超时，明确告知响应未完整返回
+      error.value = headersReceived
+        ? '请求超时，服务器响应未完整返回，请重试'
+        : '请求超时，请稍后重试'
+    } else if (err.message === 'Failed to fetch') {
+      error.value = '无法连接到服务器，请稍后重试'
+    } else {
+      error.value = err.message || '提交失败，请稍后重试'
+    }
     submitting.value = false
+  } finally {
+    clearTimeout(timeoutId)
+    abortController = null
   }
 }
 
 function handleAnimationComplete() {
+  // 动画组件已在隐藏时自行清理定时器，这里仅做一次受守卫的状态迁移
+  if (!showAnimation.value) return
   showAnimation.value = false
   showComplete.value = true
+  submitting.value = false
 }
 
 function resetForm() {
   secretContent.value = ''
   showComplete.value = false
+  showAnimation.value = false
   error.value = ''
   submitting.value = false
+  // "再分享一个"始终开始一次全新的提交
+  submissionId = newSubmissionId()
+  lastAttemptedContent = ''
 }
 
 function goHome() {
   router.push('/')
 }
+
+onUnmounted(() => {
+  if (abortController) {
+    abortController.abort()
+    abortController = null
+  }
+})
 </script>
 
 <style scoped>
@@ -326,5 +419,32 @@ function goHome() {
   gap: 15px;
   justify-content: center;
   flex-wrap: wrap;
+}
+
+/* 完成卡片为白底，全局 btn-secondary 的白字透明白底在此不可见，需覆盖为实色 */
+.complete-card .btn-secondary {
+  background: #f3f4f6;
+  color: #4b5563;
+  border: 1px solid #d1d5db;
+  backdrop-filter: none;
+}
+
+.complete-card .btn-secondary:hover {
+  background: #e5e7eb;
+  transform: translateY(-2px);
+}
+
+.complete-card .btn-primary {
+  box-shadow: 0 4px 15px rgba(102, 126, 234, 0.4);
+}
+
+.input-error {
+  border-color: #dc2626 !important;
+  background: #fef2f2 !important;
+}
+
+.count-over {
+  color: #dc2626;
+  font-weight: 600;
 }
 </style>
